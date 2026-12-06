@@ -119,8 +119,30 @@ def _check_archive_metadata(path: Path) -> None:
         close(handle)
 
 
+_STAT_FIELDS = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns",
+                "st_mode", "st_birthtime_ns")
+
+
 def _signature(info: os.stat_result) -> tuple:
-    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_mode)
+    return tuple(getattr(info, name, None) for name in _STAT_FIELDS)
+
+
+def _check_stats(path: Path, before: os.stat_result, after: os.stat_result,
+                 message: str, *, comparison: str) -> None:
+    differences = {name: {"before": left, "after": right}
+                   for name, left, right in zip(_STAT_FIELDS, _signature(before), _signature(after))
+                   if left != right}
+    if os.name == "nt" and comparison == "path_to_fd":
+        # CPython's Windows path view can report creation time in st_ctime_ns
+        # while the descriptor view reports NTFS change time. Match creation
+        # time separately and keep full ctime checks within each view.
+        birth = getattr(before, "st_birthtime_ns", None)
+        if (birth is not None and before.st_ctime_ns == birth
+                and getattr(after, "st_birthtime_ns", None) == birth):
+            differences.pop("st_ctime_ns", None)
+    if differences:
+        raise GuardError("conflict", message, path=str(path), stat_comparison=comparison,
+                         stat_differences=differences)
 
 
 @dataclass(frozen=True)
@@ -143,17 +165,23 @@ def read_regular(path: Path, limit: int = MAX_FILE_BYTES) -> FileState:
     with os.fdopen(os.open(path, flags), "rb") as stream:
         opened = os.fstat(stream.fileno())
         _regular(path, opened)
-        if _signature(opened) != _signature(path_info):
-            raise GuardError("conflict", "The file changed while being opened.", path=str(path))
+        _check_stats(path, path_info, opened, "The file changed while being opened.",
+                     comparison="path_to_fd")
         contents = stream.read(limit + 1)
         finished = os.fstat(stream.fileno())
     final = path.lstat()
     _regular(path, final)
     if len(contents) > limit:
         raise GuardError("too_large", "File exceeds the configured byte limit.", path=str(path), limit=limit)
-    if len(contents) != path_info.st_size or not _signature(path_info) == _signature(finished) == _signature(final):
-        raise GuardError("conflict", "The file changed while being read.", path=str(path))
-    return FileState(contents, sha256(contents), _signature(final), final.st_mode)
+    _regular(path, finished)
+    message = "The file changed while being read."
+    _check_stats(path, opened, finished, message, comparison="fd_before_after")
+    _check_stats(path, path_info, final, message, comparison="path_before_after")
+    if len(contents) != path_info.st_size:
+        raise GuardError("conflict", message, path=str(path),
+                         expected_size=path_info.st_size, bytes_read=len(contents))
+    # Compare successive observations using the descriptor view as well.
+    return FileState(contents, sha256(contents), _signature(finished), final.st_mode)
 
 
 def _sync_directory(path: Path) -> None:
@@ -299,8 +327,8 @@ class Reliability:
         with path.open("r+b") as stream:
             opened = os.fstat(stream.fileno())
             _regular(path, opened)
-            if _signature(info) != _signature(opened):
-                raise GuardError("conflict", "The workspace lock was replaced.")
+            message = "The workspace lock was replaced."
+            _check_stats(path, info, opened, message, comparison="path_to_fd")
             try:
                 if os.name == "nt":
                     import msvcrt
@@ -313,8 +341,14 @@ class Reliability:
                     raise GuardError("busy", "Another DracoAegis operation holds the workspace lock.") from exc
                 raise
             # Closing the file releases the OS lock even when the body fails.
-            if self._parents(path) != parents or _signature(path.lstat()) != _signature(opened):
-                raise GuardError("conflict", "The workspace lock was replaced.")
+            if self._parents(path) != parents:
+                raise GuardError("conflict", message, path=str(path))
+            finished = os.fstat(stream.fileno())
+            final = path.lstat()
+            _regular(path, finished)
+            _regular(path, final)
+            _check_stats(path, opened, finished, message, comparison="fd_before_after")
+            _check_stats(path, info, final, message, comparison="path_before_after")
             yield
 
     def _config(self) -> dict[str, str]:

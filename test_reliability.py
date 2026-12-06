@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import reliability as dg
@@ -15,6 +16,54 @@ CLI = Path(__file__).with_name("dg.py")
 OLD = b"first\r\nprevious\r\n"
 NEW = b"first\r\nnext\r\n"
 EXTERNAL = b"external change\n"
+
+
+class StatComparisonTest(unittest.TestCase):
+    def snapshots(self):
+        path = SimpleNamespace(st_dev=7, st_ino=11, st_size=9, st_mtime_ns=100,
+                               st_ctime_ns=90, st_mode=stat.S_IFREG | 0o600,
+                               st_birthtime_ns=90)
+        opened = SimpleNamespace(**vars(path))
+        opened.st_ctime_ns = 130
+        return path, opened
+
+    def test_windows_mixed_views_accept_only_the_creation_change_time_mismatch(self):
+        name = Path("fixture.txt")
+        path, opened = self.snapshots()
+        with patch.object(dg.os, "name", "nt"):
+            dg._check_stats(name, path, opened, "conflict", comparison="path_to_fd")
+            for field in ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_mode", "st_birthtime_ns"):
+                with self.subTest(field=field):
+                    changed = SimpleNamespace(**vars(opened))
+                    setattr(changed, field, getattr(changed, field) + 1)
+                    with self.assertRaises(dg.GuardError) as caught:
+                        dg._check_stats(name, path, changed, "conflict", comparison="path_to_fd")
+                    self.assertEqual(caught.exception.code, "conflict")
+                    self.assertIn(field, caught.exception.details["stat_differences"])
+
+    def test_other_comparisons_do_not_discard_ctime(self):
+        name = Path("fixture.txt")
+        path, opened = self.snapshots()
+        for platform, comparison in (("nt", "fd_before_after"), ("nt", "path_before_after"),
+                                     ("posix", "path_to_fd")):
+            with self.subTest(platform=platform, comparison=comparison):
+                with patch.object(dg.os, "name", platform), self.assertRaises(dg.GuardError) as caught:
+                    dg._check_stats(name, path, opened, "conflict", comparison=comparison)
+                self.assertEqual(caught.exception.details["stat_differences"],
+                                 {"st_ctime_ns": {"before": 90, "after": 130}})
+
+    def test_windows_mixed_views_require_creation_time_evidence(self):
+        name = Path("fixture.txt")
+        path, opened = self.snapshots()
+        with patch.object(dg.os, "name", "nt"):
+            path.st_ctime_ns = 110
+            with self.assertRaises(dg.GuardError) as caught:
+                dg._check_stats(name, path, opened, "conflict", comparison="path_to_fd")
+            self.assertEqual(set(caught.exception.details["stat_differences"]), {"st_ctime_ns"})
+            del path.st_birthtime_ns, opened.st_birthtime_ns
+            with self.assertRaises(dg.GuardError) as caught:
+                dg._check_stats(name, path, opened, "conflict", comparison="path_to_fd")
+            self.assertIn("st_ctime_ns", caught.exception.details["stat_differences"])
 
 
 class WorkspaceTest(unittest.TestCase):
@@ -159,6 +208,63 @@ class WorkspaceTest(unittest.TestCase):
             self.assert_error("conflict", self.guard.write, self.name, self.old_sha, NEW)
         self.assertEqual(self.guard.history()[0]["status"], "rejected")
         self.assertEqual(self.target.read_bytes(), OLD)
+
+    def test_read_rejects_descriptor_ctime_change_during_read(self):
+        fstat = os.fstat
+        calls = 0
+
+        def change_second_snapshot(fd):
+            nonlocal calls
+            calls += 1
+            info = fstat(fd)
+            if calls == 2:
+                info = SimpleNamespace(**{name: getattr(info, name)
+                                          for name in dir(info) if name.startswith("st_")})
+                info.st_ctime_ns += 100
+            return info
+
+        with patch.object(dg.os, "fstat", side_effect=change_second_snapshot):
+            details = self.assert_error("conflict", dg.read_regular, self.target)
+        self.assertEqual(details["stat_comparison"], "fd_before_after")
+        self.assertEqual(set(details["stat_differences"]), {"st_ctime_ns"})
+        self.assertEqual(self.target.read_bytes(), OLD)
+
+    def test_read_rejects_same_content_file_swapped_between_path_and_open(self):
+        replacement = self.root / "external.tmp"
+        replacement.write_bytes(OLD)
+        original = self.target.lstat()
+        os.utime(replacement, ns=(original.st_atime_ns, original.st_mtime_ns))
+        open_file = os.open
+
+        def replace_before_open(path, flags):
+            os.replace(replacement, path)
+            return open_file(path, flags)
+
+        with patch.object(dg.os, "open", side_effect=replace_before_open):
+            details = self.assert_error("conflict", dg.read_regular, self.target)
+        self.assertEqual(details["stat_comparison"], "path_to_fd")
+        self.assertIn("st_ino", details["stat_differences"])
+        self.assertEqual(self.target.read_bytes(), OLD)
+
+    def test_restore_rejects_same_size_external_edit_with_original_mtime(self):
+        write = self.guard.write(self.name, self.old_sha, NEW)
+        original_save = self.guard._save_record
+        external = NEW.upper()
+
+        def edit_after_prepare(record):
+            original_save(record)
+            if record["status"] == "prepared":
+                original = self.target.lstat()
+                self.target.write_bytes(external)
+                os.utime(self.target, ns=(original.st_atime_ns, original.st_mtime_ns))
+                self.assertEqual(self.target.lstat().st_mtime_ns, original.st_mtime_ns)
+
+        with patch.object(self.guard, "_save_record", side_effect=edit_after_prepare):
+            details = self.assert_error("conflict", self.guard.restore, self.name, write["id"], self.new_sha)
+        self.assertEqual(self.target.read_bytes(), external)
+        inspection = self.guard.inspect(details["operation_id"])
+        self.assertEqual(inspection["observed"], "matches_neither")
+        self.assertTrue(self.guard.verify_archive()["verified"])
 
     def test_archiving_failure_leaves_target_untouched(self):
         with patch.object(self.guard, "_put_blob", side_effect=OSError("disk full")):
