@@ -5,7 +5,7 @@
 下载 ZIP 和同次发布的 `SHA256SUMS.txt`。先核对归档的 SHA-256，再解压到单独目录。无需管理员权限、注册表修改、安装器、pip 或网络连接。首次验收使用 Windows 本地 NTFS 与 Python 3.10.10。
 
 ~~~powershell
-$asset = 'DracoAegis-v0.2.0-alpha.zip'
+$asset = 'DracoAegis-v0.2.0-alpha-r1.zip'
 $rows = @(Get-Content -LiteralPath .\SHA256SUMS.txt | Where-Object { $_ -match ('^[a-f0-9]{64}  ' + [regex]::Escape($asset) + '$') })
 if ($rows.Count -ne 1) { throw 'Expected one checksum entry for the ZIP' }
 $expected = ($rows[0] -split '  ')[0]
@@ -13,7 +13,7 @@ if ((Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash.ToLowerInvariant()
     throw 'SHA-256 mismatch'
 }
 Expand-Archive -LiteralPath $asset -DestinationPath .\dg-alpha
-$tool = (Resolve-Path .\dg-alpha\DracoAegis-v0.2.0-alpha\dg.py).Path
+$tool = (Resolve-Path .\dg-alpha\DracoAegis-v0.2.0-alpha-r1\dg.py).Path
 python -B $tool --version
 ~~~
 
@@ -53,10 +53,10 @@ if ($LASTEXITCODE -ne 0) { throw 'Restore failed' }
 From the directory with the ZIP and `SHA256SUMS.txt`, verify and extract using Python 3.10+.
 
 ~~~sh
-asset=DracoAegis-v0.2.0-alpha.zip
+asset=DracoAegis-v0.2.0-alpha-r1.zip
 python3 -c 'from hashlib import sha256; from pathlib import Path; import sys; path = Path(sys.argv[1]); entries = dict(line.split("  ", 1)[::-1] for line in Path("SHA256SUMS.txt").read_text("ascii").splitlines()); sys.exit(0 if sha256(path.read_bytes()).hexdigest() == entries.get(path.name) else "SHA-256 mismatch")' "$asset" || exit 1
 python3 -m zipfile -e "$asset" ./draco-aegis-alpha
-tool="$PWD/draco-aegis-alpha/DracoAegis-v0.2.0-alpha/dg.py"
+tool="$PWD/draco-aegis-alpha/DracoAegis-v0.2.0-alpha-r1/dg.py"
 python3 -B "$tool" --version
 root=$(mktemp -d)
 root=$(cd "$root" && pwd -P)
